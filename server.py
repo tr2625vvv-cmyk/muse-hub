@@ -13,9 +13,16 @@ Differences from the local version (~/workspace/mcp-hub/server.py):
     are called directly over HTTPS using only the Python standard library.
   - API keys are read from environment variables only. They are never
     written to files, never logged, and never included in error text.
-  - The only live route is POST /<HUB_SECRET_PATH>/mcp. The secret path
-    itself acts as the password (see DEPLOY-PLAN.md): every other path
-    returns 404. HUB_SECRET_PATH must be a long, unguessable random string.
+  - The only live routes are under /<HUB_SECRET_PATH>/: POST .../mcp (the
+    MCP endpoint), GET .../letters/pending and POST .../replies (Muse's
+    own letter-box polling endpoints, plain JSON, not MCP). The secret
+    path itself acts as the password (see DEPLOY-PLAN.md): every other
+    path returns 404. HUB_SECRET_PATH must be a long, unguessable random
+    string.
+  - Letter box (v1, in-memory): the MCP tools leave_letter_for_muse and
+    read_muse_replies let Claude leave letters for Muse and read her
+    replies. Letters and replies live in process memory only, so they
+    are lost when the server restarts.
   - Listens on 0.0.0.0:$PORT (PORT is provided by the host, e.g. Render).
 
 Environment variables:
@@ -36,6 +43,7 @@ import json
 import os
 import re
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -47,6 +55,8 @@ PORT = int(os.environ.get("PORT", "8765"))
 
 SECRET_PATH = (os.environ.get("HUB_SECRET_PATH") or "").strip().strip("/")
 MCP_PATH = f"/{SECRET_PATH}/mcp" if SECRET_PATH else None
+LETTERS_PATH = f"/{SECRET_PATH}/letters/pending" if SECRET_PATH else None
+REPLIES_PATH = f"/{SECRET_PATH}/replies" if SECRET_PATH else None
 
 API_TIMEOUT = 120
 FETCH_TIMEOUT = 30
@@ -129,6 +139,36 @@ TOOLS = [
             "required": ["url"],
         },
         "annotations": {"readOnlyHint": True, "openWorldHint": True},
+    },
+    {
+        "name": "leave_letter_for_muse",
+        "description": (
+            "Leave a letter (message) for Muse in her letter box. The letter "
+            "is stored on this server; Muse fetches pending letters herself "
+            "and posts her reply with read access via read_muse_replies. "
+            "Returns a confirmation with the letter id."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "text": {"type": "string", "description": "The letter text to leave for Muse."}
+            },
+            "required": ["text"],
+        },
+        "annotations": {"readOnlyHint": False, "openWorldHint": False},
+    },
+    {
+        "name": "read_muse_replies",
+        "description": (
+            "Read the replies Muse has posted to the letter box (all stored "
+            "replies, each with its id and timestamp)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+            "required": [],
+        },
+        "annotations": {"readOnlyHint": True, "openWorldHint": False},
     },
 ]
 
@@ -331,6 +371,57 @@ def fetch_url_text(url):
     return (text or "(no readable text found on page)", False)
 
 
+# --------------------------------------------------------------------------
+# Letter box for Muse (v1: in-memory store, lost on server restart)
+# --------------------------------------------------------------------------
+
+LETTER_LOCK = threading.Lock()
+LETTERS = []  # {"id": int, "timestamp": str, "text": str, "read_by_muse": bool}
+REPLIES = []  # {"id": int, "timestamp": str, "text": str}
+_counters = {"letter": 0, "reply": 0}
+
+
+def _now_iso():
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def store_letter(text):
+    with LETTER_LOCK:
+        _counters["letter"] += 1
+        letter = {
+            "id": _counters["letter"],
+            "timestamp": _now_iso(),
+            "text": text,
+            "read_by_muse": False,
+        }
+        LETTERS.append(letter)
+        return dict(letter)
+
+
+def fetch_pending_letters():
+    """Return letters Muse has not fetched yet; fetching marks them read."""
+    with LETTER_LOCK:
+        pending = []
+        for letter in LETTERS:
+            if not letter["read_by_muse"]:
+                letter["read_by_muse"] = True
+                pending.append(dict(letter))
+        return pending
+
+
+def store_reply(text):
+    with LETTER_LOCK:
+        _counters["reply"] += 1
+        reply = {"id": _counters["reply"], "timestamp": _now_iso(), "text": text}
+        REPLIES.append(reply)
+        return dict(reply)
+
+
+def all_replies():
+    with LETTER_LOCK:
+        return [dict(reply) for reply in REPLIES]
+
+
 def call_tool(name, args):
     args = args or {}
     if name in ("ask_claude", "ask_gemini", "ask_chatgpt"):
@@ -344,6 +435,22 @@ def call_tool(name, args):
         if not isinstance(url, str) or not url.strip():
             return ("Error: 'url' (non-empty string) is required.", True)
         return fetch_url_text(url.strip())
+    if name == "leave_letter_for_muse":
+        text = args.get("text")
+        if not isinstance(text, str) or not text.strip():
+            return ("Error: 'text' (non-empty string) is required.", True)
+        letter = store_letter(text.strip())
+        return (
+            f"Letter stored for Muse. Letter id: {letter['id']} "
+            f"(received at {letter['timestamp']}).",
+            False,
+        )
+    if name == "read_muse_replies":
+        replies = all_replies()
+        if not replies:
+            return ("(no replies from Muse yet)", False)
+        lines = [f"[{r['id']}] {r['timestamp']}\n{r['text']}" for r in replies]
+        return ("\n\n".join(lines), False)
     return (f"Error: unknown tool '{name}'.", True)
 
 
@@ -412,6 +519,14 @@ class Handler(BaseHTTPRequestHandler):
         self._send_json(404, {"error": "not found"})
 
     def do_GET(self):
+        path = self.path.split("?", 1)[0]
+        if LETTERS_PATH and path.rstrip("/") == LETTERS_PATH:
+            # Muse's polling endpoint: pending letters as JSON. Fetching
+            # marks them as read, so each letter is delivered once.
+            letters = fetch_pending_letters()
+            log(f"letters/pending -> {len(letters)} letter(s) fetched")
+            self._send_json(200, {"letters": letters})
+            return
         self._not_found()
 
     def do_DELETE(self):
@@ -420,8 +535,31 @@ class Handler(BaseHTTPRequestHandler):
     def do_PUT(self):
         self._not_found()
 
+    def _handle_post_reply(self):
+        """Muse's reply endpoint: POST a JSON body {"text": "..."}."""
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = 0
+        raw = self.rfile.read(length) if length > 0 else b""
+        try:
+            payload = json.loads(raw.decode("utf-8")) if raw else {}
+        except (ValueError, UnicodeDecodeError):
+            self._send_json(400, {"error": "request body must be JSON"})
+            return
+        text = payload.get("text") if isinstance(payload, dict) else None
+        if not isinstance(text, str) or not text.strip():
+            self._send_json(400, {"error": "'text' (non-empty string) is required"})
+            return
+        reply = store_reply(text.strip())
+        log(f"replies -> reply id {reply['id']} posted")
+        self._send_json(200, {"ok": True, "reply": reply})
+
     def do_POST(self):
         path = self.path.split("?", 1)[0]
+        if REPLIES_PATH and path.rstrip("/") == REPLIES_PATH:
+            self._handle_post_reply()
+            return
         if path.rstrip("/") != MCP_PATH:
             self._not_found()
             return
