@@ -62,6 +62,7 @@ REPLIES_PATH = f"/{SECRET_PATH}/replies" if SECRET_PATH else None
 
 API_TIMEOUT = 120
 FETCH_TIMEOUT = 30
+MAX_BODY_BYTES = 10_000_000
 FETCH_MAX_CHARS = 8000
 MAX_TOKENS = 2048
 
@@ -571,6 +572,86 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):  # never log the secret path or query
         log(f"{self.address_string()} {self.command}")
 
+    def send_error(self, code, message=None, explain=None):
+        # A protocol-level error (unknown method, garbled request line, ...)
+        # can mean the request stream is out of sync. Never keep such a
+        # connection alive: leftover bytes would corrupt the next request.
+        self.close_connection = True
+        super().send_error(code, message, explain)
+
+    def _read_body(self):
+        """Read this request's body completely and return it as bytes.
+
+        Handles Content-Length and chunked transfer encoding. Returns
+        None when the body cannot be read cleanly; in that case the
+        connection is marked for closing so a desynced stream is dropped
+        instead of poisoning the next request on this connection.
+        """
+        try:
+            te = (self.headers.get("Transfer-Encoding") or "").lower()
+            if "chunked" in te:
+                chunks = []
+                total = 0
+                while True:
+                    size_line = self.rfile.readline(65536)
+                    if not size_line:
+                        self.close_connection = True
+                        return None
+                    try:
+                        size = int(size_line.split(b";", 1)[0].strip(), 16)
+                    except ValueError:
+                        self.close_connection = True
+                        return None
+                    if size == 0:
+                        # Trailer part: read lines up to the empty line.
+                        while True:
+                            trailer = self.rfile.readline(65536)
+                            if trailer in (b"\r\n", b"\n", b""):
+                                break
+                        return b"".join(chunks)
+                    total += size
+                    if total > MAX_BODY_BYTES:
+                        self.close_connection = True
+                        return None
+                    data = self.rfile.read(size)
+                    if len(data) != size:
+                        self.close_connection = True
+                        return None
+                    chunks.append(data)
+                    if self.rfile.read(2) != b"\r\n":
+                        self.close_connection = True
+                        return None
+            length_header = self.headers.get("Content-Length")
+            if length_header is None:
+                return b""
+            try:
+                length = int(length_header)
+            except ValueError:
+                self.close_connection = True
+                return None
+            if length < 0 or length > MAX_BODY_BYTES:
+                self.close_connection = True
+                return None
+            if length == 0:
+                return b""
+            data = self.rfile.read(length)
+            if len(data) != length:
+                self.close_connection = True
+                return None
+            return data
+        except Exception:
+            self.close_connection = True
+            return None
+
+    def _drain_body(self):
+        """Read and discard the request body (for routes that ignore it).
+
+        With HTTP/1.1 keep-alive, an unread body is parsed as the start
+        of the next request and corrupts it, so every route must consume
+        the body even when it does not use it.
+        """
+        return self._read_body() is not None
+
     def _send_json(self, code, obj):
         body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
         self.send_response(code)
@@ -583,6 +664,7 @@ class Handler(BaseHTTPRequestHandler):
         self._send_json(404, {"error": "not found"})
 
     def do_GET(self):
+        self._drain_body()
         path = self.path.split("?", 1)[0]
         if LETTERS_PATH and path.rstrip("/") == LETTERS_PATH:
             # Muse's polling endpoint: pending letters as JSON. Fetching
@@ -594,18 +676,19 @@ class Handler(BaseHTTPRequestHandler):
         self._not_found()
 
     def do_DELETE(self):
+        self._drain_body()
         self._not_found()
 
     def do_PUT(self):
+        self._drain_body()
         self._not_found()
 
     def _handle_post_reply(self):
         """Muse's reply endpoint: POST a JSON body {"text": "..."}."""
-        try:
-            length = int(self.headers.get("Content-Length") or 0)
-        except ValueError:
-            length = 0
-        raw = self.rfile.read(length) if length > 0 else b""
+        raw = self._read_body()
+        if raw is None:
+            self._send_json(400, {"error": "request body could not be read"})
+            return
         try:
             payload = json.loads(raw.decode("utf-8")) if raw else {}
         except (ValueError, UnicodeDecodeError):
@@ -625,13 +708,16 @@ class Handler(BaseHTTPRequestHandler):
             self._handle_post_reply()
             return
         if path.rstrip("/") != MCP_PATH:
+            self._drain_body()
             self._not_found()
             return
-        try:
-            length = int(self.headers.get("Content-Length") or 0)
-        except ValueError:
-            length = 0
-        raw = self.rfile.read(length) if length > 0 else b""
+        raw = self._read_body()
+        if raw is None:
+            self._send_json(
+                400,
+                {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}},
+            )
+            return
         try:
             payload = json.loads(raw.decode("utf-8")) if raw else {}
         except (ValueError, UnicodeDecodeError):
