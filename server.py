@@ -21,8 +21,10 @@ Differences from the local version (~/workspace/mcp-hub/server.py):
     string.
   - Letter box (v1, in-memory): the MCP tools leave_letter_for_muse and
     read_muse_replies let Claude leave letters for Muse and read her
-    replies. Letters and replies live in process memory only, so they
-    are lost when the server restarts.
+    replies. The ask_muse tool stores its prompt as a letter in the same
+    box and returns Muse's newest not-yet-returned reply, if any.
+    Letters and replies live in process memory only, so they are lost
+    when the server restarts.
   - Listens on 0.0.0.0:$PORT (PORT is provided by the host, e.g. Render).
 
 Environment variables:
@@ -169,6 +171,27 @@ TOOLS = [
             "required": [],
         },
         "annotations": {"readOnlyHint": True, "openWorldHint": False},
+    },
+    {
+        "name": "ask_muse",
+        "description": (
+            "Ask Muse a question via her letter box. The prompt is stored "
+            "as a letter for Muse (same store as leave_letter_for_muse); "
+            "she fetches letters herself and posts her reply to the letter "
+            "box. If Muse has posted a reply that this tool has not "
+            "returned yet, the newest such reply is included in the "
+            "result; otherwise a confirmation is returned and her reply "
+            "can be picked up later via read_muse_replies or a later "
+            "ask_muse call."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "prompt": {"type": "string", "description": "The question or instruction to send to Muse."}
+            },
+            "required": ["prompt"],
+        },
+        "annotations": {"readOnlyHint": False, "openWorldHint": False},
     },
 ]
 
@@ -422,6 +445,27 @@ def all_replies():
         return [dict(reply) for reply in REPLIES]
 
 
+# Highest reply id already handed back by the ask_muse tool. read_muse_replies
+# does not touch this: it always returns every stored reply.
+_ask_muse_seen = {"reply_id": 0}
+
+
+def store_letter_and_newest_unseen_reply(text):
+    """Store a letter for Muse (ask_muse) and return (letter, reply), where
+    reply is the newest stored reply from Muse that ask_muse has not
+    returned yet, or None. Returning a reply marks it as seen by ask_muse."""
+    letter = store_letter(text)
+    with LETTER_LOCK:
+        newest = None
+        for reply in REPLIES:
+            if reply["id"] > _ask_muse_seen["reply_id"]:
+                newest = reply
+        if newest is not None:
+            _ask_muse_seen["reply_id"] = newest["id"]
+            newest = dict(newest)
+        return letter, newest
+
+
 def call_tool(name, args):
     args = args or {}
     if name in ("ask_claude", "ask_gemini", "ask_chatgpt"):
@@ -445,6 +489,26 @@ def call_tool(name, args):
             f"(received at {letter['timestamp']}).",
             False,
         )
+    if name == "ask_muse":
+        prompt = args.get("prompt")
+        if not isinstance(prompt, str) or not prompt.strip():
+            return ("Error: 'prompt' (non-empty string) is required.", True)
+        letter, reply = store_letter_and_newest_unseen_reply(prompt.strip())
+        text = (
+            f"Letter stored for Muse. Letter id: {letter['id']} "
+            f"(received at {letter['timestamp']})."
+        )
+        if reply is not None:
+            text += (
+                f"\n\nNewest reply from Muse:\n"
+                f"[{reply['id']}] {reply['timestamp']}\n{reply['text']}"
+            )
+        else:
+            text += (
+                " Muse's reply will come back through read_muse_replies "
+                "or a later ask_muse call."
+            )
+        return (text, False)
     if name == "read_muse_replies":
         replies = all_replies()
         if not replies:
